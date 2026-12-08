@@ -121,7 +121,7 @@ Open `include/config.h` and update the settings for your network:
 
 ## Usage from Mobile Data
 
-Ensure **Tailscale is ON** on your phone (with mobile data active , **does not work when on `DEFAULT_WIFI_SSID` will work on every other wifi (2.4ghz only)**).
+Ensure **Tailscale is ON** on your phone (with mobile data active , **does not work when connected `DEFAULT_WIFI_SSID`, will work on every other WIFI (2.4ghz only)**).
 
 1. **Browser Web Page (Easiest):**
    - Open `http://<ESP32_TAILSCALE_IP>/` (or `http://esp32-wol/` if MagicDNS is enabled).
