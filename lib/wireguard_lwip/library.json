@@ -1,0 +1,14 @@
+{
+  "name": "wireguard_lwip",
+  "version": "1.0.0",
+  "description": "WireGuard implementation for lwIP on ESP32",
+  "build": {
+    "flags": [
+      "-Isrc",
+      "-Isrc/crypto/refc",
+      "-DWIREGUARD_CRYPTO_REFC=1",
+      "-O2",
+      "-Wno-stringop-overread"
+    ]
+  }
+}

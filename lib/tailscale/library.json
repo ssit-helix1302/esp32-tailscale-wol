@@ -1,0 +1,17 @@
+{
+  "name": "tailscale",
+  "version": "3.0.0",
+  "description": "Tailscale-compatible VPN client for ESP32",
+  "dependencies": {
+    "wireguard_lwip": "*"
+  },
+  "build": {
+    "flags": [
+      "-Iinclude",
+      "-Isrc",
+      "-O2",
+      "-Wno-format",
+      "-Wno-stringop-overread"
+    ]
+  }
+}
