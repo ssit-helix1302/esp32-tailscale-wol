@@ -22,6 +22,11 @@ An Arduino-framework PlatformIO project for the **ESP32 WROOM** (`esp32doit-devk
   - One-tap **Wake** button using your configured `DEFAULT_TARGET_NAME` (without exposing its MAC address on the web page).
   - Manual MAC address input form to wake any other device on your LAN.
   - Direct endpoint `http://<ESP32_TAILSCALE_IP>/wake` (default target) and `http://<ESP32_TAILSCALE_IP>/wake?mac=AA:BB:CC:DD:EE:FF`.
+  - **Wi-Fi Settings (`/wifi`):** Scan and choose nearby 2.4 GHz networks or type any SSID and password manually, confirm, save to NVS, and reboot directly onto the new Wi-Fi and Tailscale.
+- **`esp32-connect` Setup AP (Away-from-Home Wi-Fi Provisioning):**
+  - On boot, the ESP32 opens a password-protected Wi-Fi hotspot (`esp32-connect`, password `Set-Password`) for **1 minute** (`http://192.168.4.1/` with captive portal).
+  - If the setup webpage is opened during that 1-minute window, the timer extends once by **2 minutes** so you can choose or write new Wi-Fi credentials, save to NVS, and reboot immediately into the new Wi-Fi and Tailscale.
+  - If nothing is submitted before the timer expires, it closes `esp32-connect` and falls back to the saved Wi-Fi and Tailscale as usual.
 - **Standard WoL & Command UDP Listeners:**
   - **UDP Port `9`:** Accepts standard 102-byte Wake-on-LAN magic packets from mobile WoL apps.
   - **UDP Port `9999`:** Accepts text commands (`wake <MAC>`, `wol <MAC>`, `<MAC>`, or `ping` -> `pong`).
@@ -75,6 +80,9 @@ Open `include/config.h` and update the settings for your network:
 | `DEFAULT_TARGET_NAME` | Label shown on the quick-wake button on the web page (e.g., `My PC`). |
 | `DEFAULT_TARGET_MAC` | MAC address used when tapping the quick-wake button (e.g., `"AA:BB:CC:DD:EE:FF"`). Leave `""` to hide the quick-wake button and use the manual input box only. |
 | `ENABLE_SERIAL_LOGS` | Set to `1` during first flash so you can read the assigned `100.x.y.z` Tailscale IP in the Serial Monitor. Set to `0` afterwards for silent operation. |
+| `SETUP_AP_SSID` / `SETUP_AP_PASSWORD` | Temporary setup hotspot credentials (`esp32-connect` / `Set-Password`) opened on boot for changing Wi-Fi without reflashing. |
+| `SETUP_AP_INITIAL_MS` / `SETUP_AP_EXTEND_MS` | Initial setup AP boot window (`60000` ms = 1 min) and one-time extension (`120000` ms = 2 min) when the setup webpage is opened. |
+| `WIFI_CONNECT_TIMEOUT_MS` | How long (`30000` ms) to wait for saved Wi-Fi before re-opening `esp32-connect`. |
 
 > **Before pushing to GitHub:** Do not commit real WiFi passwords, auth keys, or MAC addresses in `include/config.h`. Keep placeholders in your repository or revert `include/config.h` before committing.
 
@@ -139,14 +147,26 @@ Ensure **Tailscale is ON** on your phone (with mobile data active , **does not w
 
 ---
 
+## Changing Wi-Fi Away from Home (`esp32-connect`)
+
+If you take the ESP32 somewhere your saved home Wi-Fi is out of range (or want to switch networks before connecting):
+
+1. Power on the ESP32. It opens the **`esp32-connect`** Wi-Fi hotspot for **1 minute** (faster `150 ms` LED blink).
+2. Connect your phone or laptop to **`esp32-connect`** using password **`Set-Password`**, and open `http://192.168.4.1/` (or tap the captive-portal prompt).
+3. Opening the page extends the setup window once by **2 minutes**. Choose a scanned 2.4 GHz network or type an SSID manually, enter the password, and click **Confirm & Reboot**.
+4. The ESP32 saves the new credentials to NVS (overriding `include/config.h` defaults) and reboots straight onto the new Wi-Fi and Tailscale. *(Tip: forget `esp32-connect` on your phone afterwards so it does not auto-rejoin on future boots.)*
+
+---
+
 ## Status LED Behavior (GPIO 2)
 
 | Pattern | Meaning |
 | :--- | :--- |
+| Very fast blink (`150 ms`) | `esp32-connect` setup AP active (1 min, +2 min if page opened) |
 | Fast blink (`250 ms`) | Connecting to WiFi or Tailscale |
 | Solid ON | Connected to WiFi and Tailscale |
 | 3 quick flashes | WoL magic packet broadcast sent |
-| Slow blink (`800 ms`) | Missing WiFi/Tailscale config or initialization failed |
+| Slow blink (`800 ms`) | Missing Tailscale config or initialization failed |
 
 ---
 

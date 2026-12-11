@@ -31,8 +31,16 @@
 #define WOL_COMMAND_PORT          9999
 #define WOL_HTTP_PORT             80
 
+/* Setup Access Point ("esp32-connect") opened on boot */
+#define SETUP_AP_SSID             "esp32-connect"
+#define SETUP_AP_PASSWORD         "Set-Password"   // Minimum 8 characters for WPA2
+#define SETUP_AP_INITIAL_MS       60000           // 1-minute initial window on boot (ms)
+#define SETUP_AP_EXTEND_MS        120000          // Extend once by 2 minutes when webpage is hit (ms)
+#define WIFI_CONNECT_TIMEOUT_MS   30000           // STA connect timeout before re-entering setup AP
+#define WIFI_TX_POWER_LEVEL       WIFI_POWER_17dBm // Lower peak TX current to prevent USB brownouts
+
 /* Onboard status LED pin for ESP32 DOIT DevKit V1 */
 #define STATUS_LED_PIN            2
 
 /* Set to 1 to enable Serial logs and CLI at 115200 baud, or 0 for silent mode */
-#define ENABLE_SERIAL_LOGS        0 
+#define ENABLE_SERIAL_LOGS        0

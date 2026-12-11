@@ -6,14 +6,17 @@
  */
 
 #include <Arduino.h>
+#include <DNSServer.h>
 #include <Preferences.h>
 #include <WiFi.h>
 #include <ctype.h>
 #include <errno.h>
 #include <esp_log.h>
+#include <freertos/semphr.h>
 #include <lwip/inet.h>
 #include <lwip/sockets.h>
 #include <nvs_flash.h>
+#include <stdlib.h>
 #include <string.h>
 
 #include "config.h"
@@ -35,6 +38,7 @@
 SET_LOOP_TASK_STACK_SIZE(12 * 1024);
 
 static Preferences prefs;
+static SemaphoreHandle_t g_prefs_mutex = nullptr;
 static ts_t *g_ts = nullptr;
 static TaskHandle_t g_wol_task = nullptr;
 
@@ -44,6 +48,7 @@ static String g_ts_key;
 static String g_ts_name;
 static String g_target_name;
 static String g_default_mac;
+static bool g_wifi_from_nvs = false;
 
 static volatile bool g_tailscale_connected = false;
 static unsigned long g_last_led_ms = 0;
@@ -51,6 +56,48 @@ static bool g_led_state = false;
 #if ENABLE_SERIAL_LOGS
 static String g_serial_line;
 #endif
+
+static constexpr int MAX_WIFI_SCAN_RESULTS = 15;
+struct WifiScanEntry {
+    char ssid[33];
+    int32_t rssi;
+    bool encrypted;
+};
+
+static WifiScanEntry *g_scan_cache = nullptr;
+static int g_scan_count = 0;
+static bool g_scan_cache_ready = false;
+static uint32_t g_ap_deadline_ms = 0;
+static bool g_ap_extended = false;
+static bool g_ap_skip_requested = false;
+
+static void prefsLock() {
+    if (g_prefs_mutex) xSemaphoreTake(g_prefs_mutex, portMAX_DELAY);
+}
+
+static void prefsUnlock() {
+    if (g_prefs_mutex) xSemaphoreGive(g_prefs_mutex);
+}
+
+static void saveWifiCredentials(const String &ssid, const String &pass, bool set_skip_ap) {
+    prefsLock();
+    prefs.putString("ssid", ssid);
+    prefs.putString("pass", pass);
+    if (set_skip_ap) {
+        prefs.putBool("skip_ap", true);
+    }
+    prefsUnlock();
+}
+
+static bool consumeSkipApFlag() {
+    prefsLock();
+    bool skip = prefs.getBool("skip_ap", false);
+    if (skip) {
+        prefs.putBool("skip_ap", false);
+    }
+    prefsUnlock();
+    return skip;
+}
 
 /* MAC parsing and formatting */
 
@@ -395,12 +442,13 @@ static void sendHttpPage(int client_fd, int status_code, const char *status_msg,
         "border-radius:8px;margin:10px 0;text-align:center;text-decoration:none}"
         "input{background:#222;color:#fff;border:1px solid #444;text-align:left}"
         ".b{background:#2563eb;color:#fff;border:0;font-weight:600}"
-        ".q{background:#16a34a}.m{padding:10px;border-radius:8px}"
+        ".q{background:#16a34a}.s{background:#374151}.m{padding:10px;border-radius:8px}"
         ".o{background:#14532d;color:#bbf7d0}.e{background:#7f1d1d;color:#fecaca}"
         "</style></head><body><h3>ESP32 Tailscale WoL</h3>%s%s"
         "<form action='/wake' method='GET'>"
         "<input name='mac' value='%s' placeholder='AA:BB:CC:DD:EE:FF' required>"
         "<button class='b' type='submit'>Send Wake-on-LAN</button></form>"
+        "<a class='b s' href='/wifi'>Wi-Fi Settings</a>"
         "<small>Enter any MAC address above to wake another device</small></body></html>",
         banner_html, quick_html, safe_mac);
 
@@ -423,6 +471,359 @@ static void sendHttpPage(int client_fd, int status_code, const char *status_msg,
         memcpy(resp + hdr_len, body, static_cast<size_t>(body_len));
         sendAllTcp(client_fd, resp, static_cast<size_t>(hdr_len + body_len));
     }
+}
+
+/* Wi-Fi scan and configuration web UI */
+
+static void escapeJsonString(const char *src, char *dst, size_t dst_len) {
+    if (!dst || dst_len == 0) return;
+    if (!src) {
+        dst[0] = '\0';
+        return;
+    }
+    size_t j = 0;
+    for (size_t i = 0; src[i] != '\0' && j + 7 < dst_len; i++) {
+        unsigned char c = static_cast<unsigned char>(src[i]);
+        if (c == '"' || c == '\\') {
+            dst[j++] = '\\';
+            dst[j++] = static_cast<char>(c);
+        } else if (c < 0x20) {
+            snprintf(dst + j, dst_len - j, "\\u%04x", c);
+            j += 6;
+        } else {
+            dst[j++] = static_cast<char>(c);
+        }
+    }
+    dst[j] = '\0';
+}
+
+static int populateScanResults(int raw_count, WifiScanEntry *out, int max_entries) {
+    int count = 0;
+    if (raw_count <= 0 || !out || max_entries <= 0) {
+        WiFi.scanDelete();
+        return 0;
+    }
+
+    for (int i = 0; i < raw_count; i++) {
+        String s = WiFi.SSID(i);
+        if (s.length() == 0 || s.length() > 32) continue;
+
+        int32_t rssi = WiFi.RSSI(i);
+        bool enc = (WiFi.encryptionType(i) != WIFI_AUTH_OPEN);
+
+        // Deduplicate mesh/multi-BSSID entries by keeping strongest RSSI
+        int dup_idx = -1;
+        for (int k = 0; k < count; k++) {
+            if (strcmp(out[k].ssid, s.c_str()) == 0) {
+                dup_idx = k;
+                break;
+            }
+        }
+        if (dup_idx >= 0) {
+            if (rssi > out[dup_idx].rssi) {
+                out[dup_idx].rssi = rssi;
+                out[dup_idx].encrypted = enc;
+            }
+            continue;
+        }
+
+        if (count < max_entries) {
+            snprintf(out[count].ssid, sizeof(out[count].ssid), "%s", s.c_str());
+            out[count].rssi = rssi;
+            out[count].encrypted = enc;
+            count++;
+        } else {
+            // Replace weakest entry if stronger
+            int min_idx = 0;
+            for (int k = 1; k < count; k++) {
+                if (out[k].rssi < out[min_idx].rssi) min_idx = k;
+            }
+            if (rssi > out[min_idx].rssi) {
+                snprintf(out[min_idx].ssid, sizeof(out[min_idx].ssid), "%s", s.c_str());
+                out[min_idx].rssi = rssi;
+                out[min_idx].encrypted = enc;
+            }
+        }
+    }
+
+    // Sort descending by RSSI
+    for (int i = 0; i < count - 1; i++) {
+        for (int j = i + 1; j < count; j++) {
+            if (out[j].rssi > out[i].rssi) {
+                WifiScanEntry tmp = out[i];
+                out[i] = out[j];
+                out[j] = tmp;
+            }
+        }
+    }
+
+    WiFi.scanDelete();
+    return count;
+}
+
+static void sendScanJsonResponse(int client_fd, const WifiScanEntry *entries, int count) {
+    static constexpr size_t JSON_BUF_SIZE = 2048;
+    char *buf = static_cast<char *>(malloc(JSON_BUF_SIZE));
+    if (!buf) {
+        const char err[] =
+            "HTTP/1.1 500 Internal Server Error\r\n"
+            "Content-Type: application/json\r\nContent-Length: 16\r\n"
+            "Connection: close\r\n\r\n{\"networks\":[]}\n";
+        sendAllTcp(client_fd, err, sizeof(err) - 1);
+        return;
+    }
+
+    size_t pos = 0;
+    pos += static_cast<size_t>(snprintf(buf + pos, JSON_BUF_SIZE - pos, "{\"networks\":["));
+    for (int i = 0; i < count && pos + 128 < JSON_BUF_SIZE; i++) {
+        char esc[70];
+        escapeJsonString(entries[i].ssid, esc, sizeof(esc));
+        int written = snprintf(buf + pos, JSON_BUF_SIZE - pos,
+                               "%s{\"ssid\":\"%s\",\"rssi\":%ld,\"enc\":%s}",
+                               (i > 0) ? "," : "",
+                               esc,
+                               static_cast<long>(entries[i].rssi),
+                               entries[i].encrypted ? "true" : "false");
+        if (written <= 0 || pos + static_cast<size_t>(written) >= JSON_BUF_SIZE - 4) break;
+        pos += static_cast<size_t>(written);
+    }
+    pos += static_cast<size_t>(snprintf(buf + pos, JSON_BUF_SIZE - pos, "]}"));
+
+    char hdr[160];
+    int hdr_len = snprintf(hdr, sizeof(hdr),
+                           "HTTP/1.1 200 OK\r\n"
+                           "Content-Type: application/json\r\n"
+                           "Content-Length: %u\r\n"
+                           "Cache-Control: no-store\r\n"
+                           "Connection: close\r\n\r\n",
+                           static_cast<unsigned int>(pos));
+    if (hdr_len > 0) {
+        sendAllTcp(client_fd, hdr, static_cast<size_t>(hdr_len));
+        sendAllTcp(client_fd, buf, pos);
+    }
+    free(buf);
+}
+
+static const char WIFI_PAGE_HEAD[] =
+    "<!doctype html><html><head><meta charset='utf-8'>"
+    "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+    "<title>ESP32 Wi-Fi Setup</title><style>"
+    "body{font-family:sans-serif;max-width:420px;margin:20px auto;padding:0 16px;background:#111;color:#eee}"
+    "input,select,.b{display:block;width:100%;box-sizing:border-box;font-size:16px;padding:11px;"
+    "border-radius:8px;margin:8px 0;text-decoration:none}"
+    "input,select{background:#222;color:#fff;border:1px solid #444}"
+    ".b{background:#2563eb;color:#fff;border:0;font-weight:600;text-align:center;cursor:pointer}"
+    ".s{background:#374151}.g{background:#16a34a}"
+    ".c{background:#1a1a1a;border:1px solid #333;border-radius:8px;padding:10px 12px;margin:10px 0;font-size:14px}"
+    ".m{padding:10px;border-radius:8px}.o{background:#14532d;color:#bbf7d0}.e{background:#7f1d1d;color:#fecaca}"
+    ".chk{display:flex;align-items:center;gap:8px;font-size:14px;margin:6px 0 12px;color:#ccc}"
+    ".chk input{width:auto;margin:0}"
+    "small{color:#9ca3af}"
+    "</style></head><body>";
+
+static const char WIFI_PAGE_TAIL[] =
+    "<script>"
+    "var tm=document.getElementById('tm');"
+    "if(tm){var sec=parseInt(tm.getAttribute('data-s')||'0',10);"
+    "setInterval(function(){if(sec>0)sec--;tm.textContent=sec+'s';},1000);}"
+    "var nets=document.getElementById('nets'),ssidEl=document.getElementById('ssid');"
+    "nets.addEventListener('change',function(){if(nets.value)ssidEl.value=nets.value;});"
+    "document.getElementById('show').addEventListener('change',function(e){"
+    "document.getElementById('pass').type=e.target.checked?'text':'password';});"
+    "function renderNets(arr){nets.innerHTML='';"
+    "var d=document.createElement('option');d.value='';"
+    "d.textContent=arr.length?'-- Choose scanned 2.4 GHz Wi-Fi --':'No 2.4 GHz networks found';"
+    "nets.appendChild(d);"
+    "for(var i=0;i<arr.length;i++){var o=document.createElement('option');"
+    "o.value=arr[i].ssid;"
+    "o.textContent=arr[i].ssid+' ('+arr[i].rssi+' dBm, '+(arr[i].enc?'Secured':'Open')+')';"
+    "nets.appendChild(o);}}"
+    "var polls=0;"
+    "function loadNets(rescan){nets.innerHTML='<option value=\"\">Scanning...</option>';"
+    "fetch('/wifi/scan'+(rescan?'?rescan=1':'')).then(function(r){"
+    "if(r.status===202){if(++polls<12)setTimeout(function(){loadNets(false);},700);"
+    "else nets.innerHTML='<option value=\"\">Scan timed out; type SSID below</option>';return null;}"
+    "return r.json();}).then(function(d){if(!d)return;if(d.scanning){if(++polls<12)setTimeout(function(){loadNets(false);},700);return;}"
+    "polls=0;renderNets(d.networks||[]);}).catch(function(){"
+    "nets.innerHTML='<option value=\"\">Scan unavailable; type SSID below</option>';});}"
+    "document.getElementById('scanBtn').addEventListener('click',function(){polls=0;loadNets(true);});"
+    "function confirmSave(){var s=ssidEl.value.trim(),p=document.getElementById('pass').value;"
+    "if(!s){alert('Please choose or enter a Wi-Fi SSID.');return false;}"
+    "if(p.length>0&&p.length<8){if(!confirm('WPA2 passwords are usually 8+ chars. Continue anyway?'))return false;}"
+    "return confirm(\"Save Wi-Fi '\"+s+\"' and reboot ESP32 now?\");}"
+    "loadNets(false);"
+    "</script></body></html>";
+
+static void sendWifiConfigPage(int client_fd, int status_code, bool setup_mode,
+                               uint32_t remaining_ms, const char *status_msg,
+                               bool is_error, const char *prefill_ssid) {
+    char safe_cur_ssid[96] = "(none)";
+    if (g_wifi_ssid.length() > 0) {
+        escapeHtmlText(g_wifi_ssid.c_str(), safe_cur_ssid, sizeof(safe_cur_ssid));
+    }
+
+    char safe_prefill[96] = "";
+    if (prefill_ssid && prefill_ssid[0] != '\0') {
+        escapeHtmlText(prefill_ssid, safe_prefill, sizeof(safe_prefill));
+    }
+
+    char banner_html[200] = "";
+    if (status_msg && status_msg[0] != '\0') {
+        char safe_msg[150];
+        escapeHtmlText(status_msg, safe_msg, sizeof(safe_msg));
+        snprintf(banner_html, sizeof(banner_html), "<p class='m %s'>%s</p>",
+                 is_error ? "e" : "o", safe_msg);
+    }
+
+    char status_line[160];
+    if (setup_mode) {
+        unsigned long rem_s = static_cast<unsigned long>((remaining_ms + 999) / 1000);
+        snprintf(status_line, sizeof(status_line),
+                 "Mode: Setup AP (<b>%s</b>)<br>Time left: <b id='tm' data-s='%lu'>%lus</b>",
+                 SETUP_AP_SSID, rem_s, rem_s);
+    } else if (WiFi.status() == WL_CONNECTED) {
+        snprintf(status_line, sizeof(status_line),
+                 "Status: Connected (<b>%s</b>, %d dBm)",
+                 WiFi.localIP().toString().c_str(), WiFi.RSSI());
+    } else {
+        snprintf(status_line, sizeof(status_line), "Status: Disconnected");
+    }
+
+    char extra_btn[180] = "";
+    if (setup_mode) {
+        if (g_wifi_ssid.length() > 0) {
+            snprintf(extra_btn, sizeof(extra_btn),
+                     "<form action='/skip' method='POST'>"
+                     "<button class='b s' type='submit'>Connect to Saved Wi-Fi Now</button></form>");
+        }
+    } else {
+        snprintf(extra_btn, sizeof(extra_btn), "<a class='b s' href='/'>Back to WoL</a>");
+    }
+
+    char dyn[1024];
+    int dyn_len = snprintf(
+        dyn, sizeof(dyn),
+        "<h3>%s</h3>"
+        "<div class='c'>Current Wi-Fi: <b>%s</b> <small>(%s)</small><br>%s</div>"
+        "%s"
+        "<select id='nets'><option value=''>Loading nearby networks...</option></select>"
+        "<button class='b s' id='scanBtn' type='button'>Rescan 2.4 GHz Networks</button>"
+        "<form action='/wifi' method='POST' onsubmit='return confirmSave()'>"
+        "<input id='ssid' name='ssid' maxlength='32' value='%s' placeholder='Choose above or write Wi-Fi SSID' required>"
+        "<input id='pass' name='pass' type='password' maxlength='63' placeholder='Wi-Fi Password (blank if open)'>"
+        "<label class='chk'><input type='checkbox' id='show'> Show password</label>"
+        "<button class='b g' type='submit'>Confirm &amp; Reboot</button>"
+        "</form>%s"
+        "<small>ESP32 supports 2.4 GHz Wi-Fi only. Saved credentials persist in NVS across reboots.</small>",
+        setup_mode ? "ESP32 Wi-Fi Setup" : "ESP32 Wi-Fi Settings",
+        safe_cur_ssid,
+        g_wifi_ssid.length() > 0 ? (g_wifi_from_nvs ? "NVS" : "config.h") : "unset",
+        status_line,
+        banner_html,
+        safe_prefill,
+        extra_btn);
+
+    if (dyn_len < 0) return;
+    if (dyn_len >= static_cast<int>(sizeof(dyn))) {
+        dyn_len = static_cast<int>(sizeof(dyn) - 1);
+    }
+
+    size_t head_len = sizeof(WIFI_PAGE_HEAD) - 1;
+    size_t tail_len = sizeof(WIFI_PAGE_TAIL) - 1;
+    size_t total_len = head_len + static_cast<size_t>(dyn_len) + tail_len;
+
+    char hdr[160];
+    int hdr_len = snprintf(
+        hdr, sizeof(hdr),
+        "HTTP/1.1 %d %s\r\n"
+        "Content-Type: text/html; charset=utf-8\r\n"
+        "Content-Length: %u\r\n"
+        "Cache-Control: no-store\r\n"
+        "Connection: close\r\n\r\n",
+        status_code, (status_code == 200) ? "OK" : "Bad Request",
+        static_cast<unsigned int>(total_len));
+    if (hdr_len <= 0) return;
+
+    sendAllTcp(client_fd, hdr, static_cast<size_t>(hdr_len));
+    sendAllTcp(client_fd, WIFI_PAGE_HEAD, head_len);
+    sendAllTcp(client_fd, dyn, static_cast<size_t>(dyn_len));
+    sendAllTcp(client_fd, WIFI_PAGE_TAIL, tail_len);
+}
+
+static void sendWifiSavedPageAndReboot(int client_fd, const char *new_ssid, bool setup_mode) {
+    char safe_ssid[96];
+    escapeHtmlText(new_ssid, safe_ssid, sizeof(safe_ssid));
+
+    char body[640];
+    int body_len = snprintf(
+        body, sizeof(body),
+        "<!doctype html><html><head><meta charset='utf-8'>"
+        "<meta name='viewport' content='width=device-width,initial-scale=1'>"
+        "<title>Rebooting...</title><style>"
+        "body{font-family:sans-serif;max-width:400px;margin:24px auto;padding:0 16px;background:#111;color:#eee}"
+        ".o{background:#14532d;color:#bbf7d0;padding:12px;border-radius:8px}"
+        "small{color:#9ca3af;display:block;margin-top:12px}"
+        "</style></head><body><h3>Wi-Fi Updated</h3>"
+        "<p class='o'>Saved <b>%s</b>. Rebooting ESP32 now...</p>"
+        "<p>It will connect to <b>%s</b> and rejoin Tailscale within ~15 seconds.</p>"
+        "%s</body></html>",
+        safe_ssid, safe_ssid,
+        setup_mode ? "<small>Tip: Forget 'esp32-connect' on your phone so it does not auto-rejoin on future boots.</small>"
+                   : "<small>Reconnect via Tailscale or your new Wi-Fi network.</small>");
+
+    if (body_len > 0) {
+        if (body_len >= static_cast<int>(sizeof(body))) {
+            body_len = static_cast<int>(sizeof(body) - 1);
+        }
+        char hdr[160];
+        int hdr_len = snprintf(
+            hdr, sizeof(hdr),
+            "HTTP/1.1 200 OK\r\n"
+            "Content-Type: text/html; charset=utf-8\r\n"
+            "Content-Length: %d\r\n"
+            "Cache-Control: no-store\r\n"
+            "Connection: close\r\n\r\n",
+            body_len);
+        if (hdr_len > 0) {
+            sendAllTcp(client_fd, hdr, static_cast<size_t>(hdr_len));
+            sendAllTcp(client_fd, body, static_cast<size_t>(body_len));
+        }
+    }
+
+    shutdown(client_fd, SHUT_WR);
+    close(client_fd);
+    SERIAL_PRINTF("[WiFi] Saved '%s' to NVS. Rebooting...\n", new_ssid);
+    delay(1200);
+    ESP.restart();
+}
+
+static bool isCaptivePortalProbe(const char *target) {
+    return strcmp(target, "/generate_204") == 0 ||
+           strcmp(target, "/gen_204") == 0 ||
+           strcmp(target, "/hotspot-detect.html") == 0 ||
+           strcmp(target, "/library/test/success.html") == 0 ||
+           strcmp(target, "/connecttest.txt") == 0 ||
+           strcmp(target, "/redirect") == 0 ||
+           strcmp(target, "/ncsi.txt") == 0 ||
+           strcmp(target, "/success.txt") == 0 ||
+           strcmp(target, "/canonical.html") == 0;
+}
+
+static size_t parseContentLengthHeader(const char *hdr, const char *hdr_end) {
+    const char *line = hdr;
+    while (line < hdr_end) {
+        const char *eol = strpbrk(line, "\r\n");
+        if (!eol || eol > hdr_end) eol = hdr_end;
+        size_t line_len = static_cast<size_t>(eol - line);
+        if (line_len > 15 && strncasecmp(line, "Content-Length:", 15) == 0) {
+            const char *val = line + 15;
+            while (val < eol && (*val == ' ' || *val == '\t')) val++;
+            return static_cast<size_t>(strtoul(val, nullptr, 10));
+        }
+        line = eol;
+        while (line < hdr_end && (*line == '\r' || *line == '\n')) line++;
+    }
+    return 0;
 }
 
 static int createHttpServerSocket(uint16_t port) {
@@ -456,19 +857,29 @@ static int createHttpServerSocket(uint16_t port) {
     return fd;
 }
 
-static void handleHttpClient(int client_fd, const struct sockaddr_in *cli_addr) {
-    static char req[512];
+static void handleHttpClient(int client_fd, const struct sockaddr_in *cli_addr, bool setup_mode) {
+    static char req[1536];
+    static char post_body[513];
 
-    struct timeval tv = { .tv_sec = 0, .tv_usec = 250000 };
+    struct timeval tv = { .tv_sec = 1, .tv_usec = 0 };
     setsockopt(client_fd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
 
     int total = 0;
+    char *hdr_end = nullptr;
+    size_t sep_len = 0;
     while (total < static_cast<int>(sizeof(req) - 1)) {
         int n = recv(client_fd, req + total, sizeof(req) - 1 - total, 0);
         if (n <= 0) break;
         total += n;
         req[total] = '\0';
-        if (strstr(req, "\r\n\r\n") != nullptr || strstr(req, "\n\n") != nullptr) {
+        hdr_end = strstr(req, "\r\n\r\n");
+        if (hdr_end) {
+            sep_len = 4;
+            break;
+        }
+        hdr_end = strstr(req, "\n\n");
+        if (hdr_end) {
+            sep_len = 2;
             break;
         }
     }
@@ -478,13 +889,45 @@ static void handleHttpClient(int client_fd, const struct sockaddr_in *cli_addr) 
         return;
     }
     req[total] = '\0';
+    if (!hdr_end) hdr_end = req + total;
 
     bool is_head = (strncmp(req, "HEAD ", 5) == 0);
+    bool is_post = (strncmp(req, "POST ", 5) == 0);
+
+    size_t content_len = is_post ? parseContentLengthHeader(req, hdr_end) : 0;
+    if (is_post && content_len > 512) {
+        const char too_large[] =
+            "HTTP/1.1 413 Payload Too Large\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        sendAllTcp(client_fd, too_large, sizeof(too_large) - 1);
+        close(client_fd);
+        return;
+    }
+
+    post_body[0] = '\0';
+    if (is_post && content_len > 0) {
+        size_t hdr_total = static_cast<size_t>((hdr_end - req)) + sep_len;
+        size_t already = (static_cast<size_t>(total) > hdr_total) ? (static_cast<size_t>(total) - hdr_total) : 0;
+        if (already > content_len) already = content_len;
+        if (already > 0) {
+            memcpy(post_body, req + hdr_total, already);
+        }
+        size_t body_read = already;
+        while (body_read < content_len) {
+            int n = recv(client_fd, post_body + body_read, content_len - body_read, 0);
+            if (n <= 0) break;
+            body_read += static_cast<size_t>(n);
+        }
+        post_body[body_read] = '\0';
+    }
 
     // Parse request target from first line: METHOD <target> HTTP/...
     char *sp1 = strchr(req, ' ');
     if (!sp1) {
-        sendHttpPage(client_fd, 400, "Malformed HTTP request", true, g_default_mac.c_str());
+        if (setup_mode) {
+            sendWifiConfigPage(client_fd, 400, true, 0, "Malformed HTTP request", true, "");
+        } else {
+            sendHttpPage(client_fd, 400, "Malformed HTTP request", true, g_default_mac.c_str());
+        }
         close(client_fd);
         return;
     }
@@ -520,7 +963,123 @@ static void handleHttpClient(int client_fd, const struct sockaddr_in *cli_addr) 
         return;
     }
 
-    if (strcmp(target, "/wake") == 0 && !is_head) {
+    if (setup_mode && isCaptivePortalProbe(target)) {
+        const char redir[] =
+            "HTTP/1.1 302 Found\r\nLocation: http://192.168.4.1/\r\n"
+            "Cache-Control: no-store\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+        sendAllTcp(client_fd, redir, sizeof(redir) - 1);
+        close(client_fd);
+        return;
+    }
+
+    if (strcmp(target, "/wifi/scan") == 0 && !is_head) {
+        char rescan_val[8] = "";
+        bool force_rescan = extractQueryParam(query, "rescan", rescan_val, sizeof(rescan_val)) &&
+                            strcmp(rescan_val, "1") == 0;
+
+        if (setup_mode && !force_rescan && g_scan_cache != nullptr && g_scan_cache_ready &&
+            WiFi.scanComplete() == WIFI_SCAN_FAILED) {
+            sendScanJsonResponse(client_fd, g_scan_cache, g_scan_count);
+            close(client_fd);
+            return;
+        }
+
+        int sc = WiFi.scanComplete();
+        if (force_rescan && sc != WIFI_SCAN_RUNNING) {
+            g_scan_cache_ready = false;
+            WiFi.scanDelete();
+            sc = WIFI_SCAN_FAILED;
+        }
+        if (sc == WIFI_SCAN_FAILED) {
+            WiFi.scanNetworks(true, false, false, 80);
+            const char scanning[] =
+                "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\n"
+                "Content-Length: 17\r\nCache-Control: no-store\r\n"
+                "Connection: close\r\n\r\n{\"scanning\":true}";
+            sendAllTcp(client_fd, scanning, sizeof(scanning) - 1);
+            close(client_fd);
+            return;
+        }
+        if (sc == WIFI_SCAN_RUNNING) {
+            const char scanning[] =
+                "HTTP/1.1 202 Accepted\r\nContent-Type: application/json\r\n"
+                "Content-Length: 17\r\nCache-Control: no-store\r\n"
+                "Connection: close\r\n\r\n{\"scanning\":true}";
+            sendAllTcp(client_fd, scanning, sizeof(scanning) - 1);
+            close(client_fd);
+            return;
+        }
+
+        if (setup_mode && g_scan_cache != nullptr) {
+            g_scan_count = populateScanResults(sc, g_scan_cache, MAX_WIFI_SCAN_RESULTS);
+            g_scan_cache_ready = true;
+            sendScanJsonResponse(client_fd, g_scan_cache, g_scan_count);
+        } else {
+            WifiScanEntry *tmp = static_cast<WifiScanEntry *>(calloc(MAX_WIFI_SCAN_RESULTS, sizeof(WifiScanEntry)));
+            int cnt = tmp ? populateScanResults(sc, tmp, MAX_WIFI_SCAN_RESULTS) : 0;
+            sendScanJsonResponse(client_fd, tmp, cnt);
+            free(tmp);
+        }
+        close(client_fd);
+        return;
+    }
+
+    if (setup_mode && is_post && strcmp(target, "/skip") == 0) {
+        g_ap_skip_requested = true;
+        const char msg[] =
+            "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 31\r\n"
+            "Connection: close\r\n\r\nConnecting to saved Wi-Fi now..";
+        sendAllTcp(client_fd, msg, sizeof(msg) - 1);
+        close(client_fd);
+        return;
+    }
+
+    if (is_post && strcmp(target, "/wifi") == 0) {
+        char ssid_param[128] = "";
+        char pass_param[256] = "";
+        extractQueryParam(post_body, "ssid", ssid_param, sizeof(ssid_param));
+        extractQueryParam(post_body, "pass", pass_param, sizeof(pass_param));
+
+        String new_ssid(ssid_param);
+        new_ssid.trim();
+        size_t ssid_len = new_ssid.length();
+        size_t pass_len = strlen(pass_param);
+
+        int32_t rem = setup_mode ? static_cast<int32_t>(g_ap_deadline_ms - millis()) : 0;
+        uint32_t rem_ms = (rem > 0) ? static_cast<uint32_t>(rem) : 0;
+
+        if (ssid_len == 0 || ssid_len > 32) {
+            sendWifiConfigPage(client_fd, 400, setup_mode, rem_ms,
+                               "SSID must be 1 to 32 characters.", true, new_ssid.c_str());
+            close(client_fd);
+            return;
+        }
+        if (pass_len > 63) {
+            sendWifiConfigPage(client_fd, 400, setup_mode, rem_ms,
+                               "Password must be 63 characters or fewer.", true, new_ssid.c_str());
+            close(client_fd);
+            return;
+        }
+
+        saveWifiCredentials(new_ssid, String(pass_param), true);
+        sendWifiSavedPageAndReboot(client_fd, new_ssid.c_str(), setup_mode);
+        return;
+    }
+
+    if (strcmp(target, "/wifi") == 0 || (setup_mode && strcmp(target, "/") == 0)) {
+        if (setup_mode && !is_head && !g_ap_extended) {
+            g_ap_extended = true;
+            g_ap_deadline_ms += SETUP_AP_EXTEND_MS;
+            SERIAL_PRINTLN("[SetupAP] Webpage hit -> extended timer by 2 minutes");
+        }
+        int32_t rem = setup_mode ? static_cast<int32_t>(g_ap_deadline_ms - millis()) : 0;
+        uint32_t rem_ms = (rem > 0) ? static_cast<uint32_t>(rem) : 0;
+        sendWifiConfigPage(client_fd, 200, setup_mode, rem_ms, nullptr, false, "");
+        close(client_fd);
+        return;
+    }
+
+    if (!setup_mode && strcmp(target, "/wake") == 0 && !is_head) {
         char mac_param[48] = "";
         bool has_explicit_mac = extractQueryParam(query, "mac", mac_param, sizeof(mac_param)) && mac_param[0] != '\0';
         if (!has_explicit_mac) {
@@ -561,7 +1120,13 @@ static void handleHttpClient(int client_fd, const struct sockaddr_in *cli_addr) 
         return;
     }
 
-    sendHttpPage(client_fd, 200, nullptr, false, "");
+    if (setup_mode) {
+        int32_t rem = static_cast<int32_t>(g_ap_deadline_ms - millis());
+        uint32_t rem_ms = (rem > 0) ? static_cast<uint32_t>(rem) : 0;
+        sendWifiConfigPage(client_fd, 200, true, rem_ms, nullptr, false, "");
+    } else {
+        sendHttpPage(client_fd, 200, nullptr, false, "");
+    }
     close(client_fd);
 }
 
@@ -646,7 +1211,7 @@ static void wolListenerTask(void *arg) {
                 socklen_t cli_len = sizeof(cli_addr);
                 int client_fd = accept(http_fd, reinterpret_cast<struct sockaddr *>(&cli_addr), &cli_len);
                 if (client_fd < 0) break;
-                handleHttpClient(client_fd, &cli_addr);
+                handleHttpClient(client_fd, &cli_addr, false);
             }
         }
 
@@ -711,7 +1276,12 @@ static bool isPlaceholder(const String &val, const char *prefix) {
 }
 
 static void loadConfig() {
-    prefs.begin("wol_cfg", false);
+    prefsLock();
+    static bool prefs_opened = false;
+    if (!prefs_opened) {
+        prefs.begin("wol_cfg", false);
+        prefs_opened = true;
+    }
 
     String compiled_ssid = DEFAULT_WIFI_SSID;
     String compiled_pass = DEFAULT_WIFI_PASSWORD;
@@ -720,12 +1290,29 @@ static void loadConfig() {
     String compiled_target = DEFAULT_TARGET_NAME;
     String compiled_mac = DEFAULT_TARGET_MAC;
 
-    g_wifi_ssid = isPlaceholder(compiled_ssid, "YOUR_") ? (prefs.isKey("ssid") ? prefs.getString("ssid", "") : "") : compiled_ssid;
-    g_wifi_pass = isPlaceholder(compiled_pass, "YOUR_") ? (prefs.isKey("pass") ? prefs.getString("pass", "") : "") : compiled_pass;
-    g_ts_key = isPlaceholder(compiled_key, "tskey-auth-YOUR_") ? (prefs.isKey("tskey") ? prefs.getString("tskey", "") : "") : compiled_key;
+    // NVS credentials always take priority over compiled defaults
+    String nvs_ssid = prefs.isKey("ssid") ? prefs.getString("ssid", "") : "";
+    if (nvs_ssid.length() > 0) {
+        g_wifi_ssid = nvs_ssid;
+        g_wifi_pass = prefs.isKey("pass") ? prefs.getString("pass", "") : "";
+        g_wifi_from_nvs = true;
+    } else {
+        g_wifi_ssid = isPlaceholder(compiled_ssid, "YOUR_") ? "" : compiled_ssid;
+        g_wifi_pass = isPlaceholder(compiled_pass, "YOUR_") ? "" : compiled_pass;
+        g_wifi_from_nvs = false;
+    }
+
+    String nvs_key = prefs.isKey("tskey") ? prefs.getString("tskey", "") : "";
+    if (nvs_key.length() > 0) {
+        g_ts_key = nvs_key;
+    } else {
+        g_ts_key = isPlaceholder(compiled_key, "tskey-auth-YOUR_") ? "" : compiled_key;
+    }
+
     g_ts_name = prefs.isKey("tsname") ? prefs.getString("tsname", compiled_name) : compiled_name;
     g_target_name = prefs.isKey("tname") ? prefs.getString("tname", compiled_target) : compiled_target;
     g_default_mac = compiled_mac.length() > 0 ? compiled_mac : (prefs.isKey("mac") ? prefs.getString("mac", "") : "");
+    prefsUnlock();
 }
 
 #if ENABLE_SERIAL_LOGS
@@ -763,7 +1350,9 @@ static void handleSerialLine(const String &line) {
         delay(200);
         ESP.restart();
     } else if (trimmed.equalsIgnoreCase("clear")) {
+        prefsLock();
         prefs.clear();
+        prefsUnlock();
         SERIAL_PRINTLN("Cleared saved NVS configuration. Rebooting...");
         delay(200);
         ESP.restart();
@@ -778,23 +1367,33 @@ static void handleSerialLine(const String &line) {
         }
     } else if (trimmed.startsWith("set ssid ")) {
         String v = trimmed.substring(9); v.trim();
+        prefsLock();
         prefs.putString("ssid", v);
+        prefsUnlock();
         SERIAL_PRINTF("Saved Wi-Fi SSID '%s'. Type 'reboot' when ready.\n", v.c_str());
     } else if (trimmed.startsWith("set pass ")) {
         String v = trimmed.substring(9); v.trim();
+        prefsLock();
         prefs.putString("pass", v);
+        prefsUnlock();
         SERIAL_PRINTLN("Saved Wi-Fi password. Type 'reboot' when ready.");
     } else if (trimmed.startsWith("set key ")) {
         String v = trimmed.substring(8); v.trim();
+        prefsLock();
         prefs.putString("tskey", v);
+        prefsUnlock();
         SERIAL_PRINTLN("Saved Tailscale auth key. Type 'reboot' when ready.");
     } else if (trimmed.startsWith("set name ")) {
         String v = trimmed.substring(9); v.trim();
+        prefsLock();
         prefs.putString("tsname", v);
+        prefsUnlock();
         SERIAL_PRINTF("Saved Tailscale device name '%s'. Type 'reboot' when ready.\n", v.c_str());
     } else if (trimmed.startsWith("set target ")) {
         String v = trimmed.substring(11); v.trim();
+        prefsLock();
         prefs.putString("tname", v);
+        prefsUnlock();
         SERIAL_PRINTF("Saved default target name '%s'. Type 'reboot' when ready.\n", v.c_str());
     } else {
         SERIAL_PRINTF("Unknown command: '%s' (type 'help')\n", trimmed.c_str());
@@ -816,36 +1415,140 @@ static void pollSerialCli() {
 }
 #endif  // ENABLE_SERIAL_LOGS
 
-/* Arduino setup and loop */
+/* Setup Access Point ("esp32-connect") and Wi-Fi connection */
 
-static void connectWiFiBlocking() {
+static void runSetupApWindow() {
+    // Only disconnect STA if Wi-Fi is already initialized (avoids ESP_ERR_WIFI_NOT_INIT)
+    if (WiFi.getMode() != WIFI_MODE_NULL) {
+        WiFi.setAutoReconnect(false);
+        WiFi.disconnect(false, false);
+        delay(50);
+    }
+
+    // Stagger PHY init, TX power cap, and SoftAP startup to avoid 3.3V brownout spikes;
+    // scanning runs asynchronously on demand when the user opens /wifi.
+    WiFi.mode(WIFI_AP_STA);
+    WiFi.setAutoReconnect(false);
+    WiFi.setTxPower(WIFI_TX_POWER_LEVEL);
+    delay(150);
+
+    g_scan_cache = static_cast<WifiScanEntry *>(calloc(MAX_WIFI_SCAN_RESULTS, sizeof(WifiScanEntry)));
+    g_scan_count = 0;
+    g_scan_cache_ready = false;
+
+    WiFi.softAP(SETUP_AP_SSID, SETUP_AP_PASSWORD);
+    IPAddress ap_ip = WiFi.softAPIP();
+    SERIAL_PRINTF("[SetupAP] Started AP '%s' at http://%s/ (window: %u ms)\n",
+                  SETUP_AP_SSID, ap_ip.toString().c_str(), SETUP_AP_INITIAL_MS);
+
+    {
+        // Stack-scoped DNSServer so its sockets/buffers are freed immediately on exit
+        DNSServer dns_server;
+        dns_server.setErrorReplyCode(DNSReplyCode::NoError);
+        dns_server.start(53, "*", ap_ip);
+
+        int setup_http_fd = createHttpServerSocket(WOL_HTTP_PORT);
+        g_ap_deadline_ms = millis() + SETUP_AP_INITIAL_MS;
+        g_ap_extended = false;
+        g_ap_skip_requested = false;
+
+        unsigned long last_blink_ms = millis();
+        bool led_on = false;
+
+        while (!g_ap_skip_requested && static_cast<int32_t>(millis() - g_ap_deadline_ms) < 0) {
+            dns_server.processNextRequest();
+#if ENABLE_SERIAL_LOGS
+            pollSerialCli();
+#endif
+            if (setup_http_fd >= 0) {
+                for (int accepted = 0; accepted < 4; accepted++) {
+                    fd_set rfds;
+                    struct timeval tv_zero = { .tv_sec = 0, .tv_usec = 0 };
+                    FD_ZERO(&rfds);
+                    FD_SET(setup_http_fd, &rfds);
+                    if (select(setup_http_fd + 1, &rfds, nullptr, nullptr, &tv_zero) <= 0) {
+                        break;
+                    }
+                    struct sockaddr_in cli_addr = {};
+                    socklen_t cli_len = sizeof(cli_addr);
+                    int client_fd = accept(setup_http_fd, reinterpret_cast<struct sockaddr *>(&cli_addr), &cli_len);
+                    if (client_fd < 0) break;
+                    handleHttpClient(client_fd, &cli_addr, true);
+                }
+            }
+
+            if (millis() - last_blink_ms >= 150) {
+                last_blink_ms = millis();
+                led_on = !led_on;
+                digitalWrite(STATUS_LED_PIN, led_on ? HIGH : LOW);
+            }
+            delay(10);
+        }
+
+        if (setup_http_fd >= 0) {
+            close(setup_http_fd);
+        }
+        dns_server.stop();
+    }
+
+    // Free all temporary setup memory before starting STA Wi-Fi and Tailscale
+    WiFi.scanDelete();
+    if (g_scan_cache) {
+        free(g_scan_cache);
+        g_scan_cache = nullptr;
+        g_scan_count = 0;
+    }
+    g_scan_cache_ready = false;
+    WiFi.softAPdisconnect(true);
     WiFi.mode(WIFI_STA);
+    digitalWrite(STATUS_LED_PIN, LOW);
+    delay(100);
+    SERIAL_PRINTF("[SetupAP] Closed. Free heap: %u B\n", static_cast<unsigned int>(ESP.getFreeHeap()));
+}
+
+static bool connectWiFiWithTimeout(uint32_t timeout_ms) {
+    if (g_wifi_ssid.length() == 0) {
+        return false;
+    }
+
+    WiFi.mode(WIFI_STA);
+    WiFi.setTxPower(WIFI_TX_POWER_LEVEL);
     WiFi.setSleep(false);  // Keep radio awake for responsive WireGuard and DERP
-    WiFi.setAutoReconnect(true);
+    WiFi.setAutoReconnect(false);  // Pace retries below instead of rapid-fire 2.4s full scans
     WiFi.setHostname(g_ts_name.c_str());
+    delay(100);
 
     SERIAL_PRINTF("[WiFi] Connecting to '%s'...\n", g_wifi_ssid.c_str());
     WiFi.begin(g_wifi_ssid.c_str(), g_wifi_pass.c_str());
 
     unsigned long start = millis();
+    unsigned long last_retry_ms = start;
     while (WiFi.status() != WL_CONNECTED) {
 #if ENABLE_SERIAL_LOGS
         pollSerialCli();
 #endif
         digitalWrite(STATUS_LED_PIN, !digitalRead(STATUS_LED_PIN));
         delay(250);
-        if (millis() - start > 30000) {
-            SERIAL_PRINTLN("[WiFi] Still waiting to connect, retrying...");
+        unsigned long now = millis();
+        if (now - start >= timeout_ms) {
+            SERIAL_PRINTF("[WiFi] Connection timeout (%u ms) for '%s'\n",
+                          static_cast<unsigned int>(timeout_ms), g_wifi_ssid.c_str());
+            WiFi.setAutoReconnect(false);
             WiFi.disconnect(false, false);
+            return false;
+        }
+        if (now - last_retry_ms >= 6000) {
+            last_retry_ms = now;
             WiFi.begin(g_wifi_ssid.c_str(), g_wifi_pass.c_str());
-            start = millis();
         }
     }
 
+    WiFi.setAutoReconnect(true);
     SERIAL_PRINTF("[WiFi] Connected! Home IP: %s, Gateway: %s, Free heap: %u B\n",
                   WiFi.localIP().toString().c_str(),
                   WiFi.gatewayIP().toString().c_str(),
                   static_cast<unsigned int>(ESP.getFreeHeap()));
+    return true;
 }
 
 void setup() {
@@ -868,19 +1571,30 @@ void setup() {
         nvs_flash_init();
     }
 
+    g_prefs_mutex = xSemaphoreCreateMutex();
     loadConfig();
 
-    if (g_wifi_ssid.length() == 0 || g_ts_key.length() == 0) {
-        SERIAL_PRINTLN("[Config] Missing Wi-Fi SSID or Tailscale auth key!");
-        SERIAL_PRINTLN("Edit include/config.h and re-upload, OR enter them here:");
-        SERIAL_PRINTLN("  set ssid YOUR_WIFI_SSID");
-        SERIAL_PRINTLN("  set pass YOUR_WIFI_PASSWORD");
+    bool skip_ap = consumeSkipApFlag();
+    while (true) {
+        if (!skip_ap) {
+            runSetupApWindow();
+            loadConfig();  // Reload in case Serial CLI updated NVS during setup window
+        }
+        skip_ap = false;
+
+        if (connectWiFiWithTimeout(WIFI_CONNECT_TIMEOUT_MS)) {
+            break;
+        }
+        SERIAL_PRINTLN("[WiFi] Re-opening esp32-connect setup AP...");
+    }
+
+    if (g_ts_key.length() == 0) {
+        SERIAL_PRINTLN("[Config] Missing Tailscale auth key!");
+        SERIAL_PRINTLN("Edit include/config.h and re-upload, OR enter via Serial:");
         SERIAL_PRINTLN("  set key tskey-auth-...");
         SERIAL_PRINTLN("  reboot");
         return;
     }
-
-    connectWiFiBlocking();
 
     ts_config_t cfg;
     ts_get_default_config(&cfg);
